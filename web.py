@@ -252,6 +252,8 @@ def force_run_job(job_name: str):
     if name not in checks.CHECKS:
         return action_response(f"Unknown job: {job_name}", "danger")
     display = checks.CHECKS[name].display
+    if checks.is_waiting(name):
+        return action_response(f"{display} is waiting for another channel scan to finish and will run after it", "warning")
     if checks.is_running(name):
         return action_response(f"{display} is already running, please wait for it to finish", "warning")
     checks.run_check_now(name)

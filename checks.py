@@ -65,19 +65,68 @@ logging.getLogger("apscheduler.executors.default").addFilter(_QuietJobFilter(QUI
 
 # --- Channel scans ---
 
-def get_videos_with_queue(discovery_func: Callable, kind: str, **kwargs) -> None:
+# Channel scans (streams, unarchived, members) take turns, so their requests to YouTube never add up
+_channel_scan_lock = threading.Lock()
+_channel_scan_owner: Optional[str] = None   # Check holding the lock, for the log
+# Checks waiting for another channel scan to finish (shown in the web UI)
+_waiting_checks: set[str] = set()
+
+
+def _display_name(check: str) -> str:
+    return CHECKS[check].display if check in CHECKS else check
+
+
+def acquire_channel_scan_lock(check: str) -> bool:
+    """
+    Wait until no other channel scan is running, then take the lock (release it with
+    release_channel_scan_lock). `check` is the name of the check (a key of CHECKS).
+    Returns False without the lock if the application is shutting down.
+    """
+    global _channel_scan_owner
+    if not _channel_scan_lock.acquire(blocking=False):
+        owner = _channel_scan_owner
+        logger.info(f"{_display_name(check)} is waiting for the {_display_name(owner) if owner else 'other channel scan'} to finish")
+        _waiting_checks.add(check)
+        try:
+            while not _channel_scan_lock.acquire(timeout=1):
+                if kill_all.is_set():
+                    return False
+        finally:
+            _waiting_checks.discard(check)
+    _channel_scan_owner = check
+    return True
+
+
+def is_waiting(check: str) -> bool:
+    """True if the check is waiting for another channel scan to finish."""
+    return check in _waiting_checks
+
+
+def release_channel_scan_lock() -> None:
+    global _channel_scan_owner
+    _channel_scan_owner = None
+    _channel_scan_lock.release()
+
+
+def get_videos_with_queue(discovery_func: Callable, kind: str, check: str, **kwargs) -> None:
     """
     Run a channel scan in a background thread and start jobs as videos are found, rather
     than waiting for every channel to be scanned. New jobs are spread out by 5-10 seconds.
+    The scan first waits for any other channel scan to finish (see acquire_channel_scan_lock).
     """
     found: "queue.Queue[DiscoveredVideo]" = queue.Queue()
-    active_ids = {job.video_id for job in jobs.snapshot_jobs(kind)}
 
     def scan() -> None:
+        if not acquire_channel_scan_lock(check):
+            return
         try:
+            # Taken after waiting for the lock, as jobs may have started or ended meanwhile
+            active_ids = {job.video_id for job in jobs.snapshot_jobs(kind)}
             discovery_func(found, active_ids=active_ids, **kwargs)
         except Exception:
             logger.exception("Channel scan failed")
+        finally:
+            release_channel_scan_lock()
 
     scan_thread = threading.Thread(target=scan, name=f"scan-{kind}", daemon=True)
     scan_thread.start()
@@ -106,9 +155,9 @@ class Check:
 
 
 CHECKS: dict[str, Check] = {
-    "streams": Check("Stream Checker", lambda: get_videos_with_queue(getVids.main, jobs.KIND_STREAM, unarchived=False)),
-    "unarchived": Check("Unarchived Checker", lambda: get_videos_with_queue(getVids.main, jobs.KIND_UNARCHIVED, unarchived=True)),
-    "members_only": Check("Members Only Checker", lambda: get_videos_with_queue(getMembers.main, jobs.KIND_STREAM)),
+    "streams": Check("Stream Checker", lambda: get_videos_with_queue(getVids.main, jobs.KIND_STREAM, "streams", unarchived=False)),
+    "unarchived": Check("Unarchived Checker", lambda: get_videos_with_queue(getVids.main, jobs.KIND_UNARCHIVED, "unarchived", unarchived=True)),
+    "members_only": Check("Members Only Checker", lambda: get_videos_with_queue(getMembers.main, jobs.KIND_STREAM, "members_only")),
     "community_posts": Check("Community Tab Checker", lambda: communityPosts.main()),
 }
 # One lock per check so a manual "Run now" and the scheduled run never overlap (which would
@@ -124,7 +173,10 @@ def job_id(name: str) -> str:
 def run_check(name: str) -> None:
     lock = _check_locks[name]
     if not lock.acquire(blocking=False):
-        logger.warning(f"{CHECKS[name].display} is already running, skipping this run")
+        if is_waiting(name):
+            logger.warning(f"{CHECKS[name].display} is already waiting for another channel scan, skipping this run")
+        else:
+            logger.warning(f"{CHECKS[name].display} is already running, skipping this run")
         return
     try:
         logger.info(f"Running {CHECKS[name].display}...")
@@ -234,5 +286,6 @@ def schedule_rows() -> list[dict[str, Any]]:
             'next_run': next_run,
             'status': status,
             'running': is_running(name),
+            'waiting': is_waiting(name),   # Running, but waiting for another channel scan
         })
     return rows

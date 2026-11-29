@@ -14,7 +14,10 @@
         <tr>
             <td>
                 <div class="fw-bold">{{ job.name }}</div>
-                {% if job.running %}
+                {% if job.waiting %}
+                    <span class="badge bg-secondary" style="font-size: 0.7em;"
+                          title="Channel scans take turns: this one starts when the running scan finishes">Waiting for another scan</span>
+                {% elif job.running %}
                     <span class="badge bg-primary" style="font-size: 0.7em;">Running</span>
                 {% elif job.status == 'Invalid' %}
                     <span class="badge bg-danger" style="font-size: 0.7em;">Invalid schedule</span>

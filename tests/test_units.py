@@ -252,13 +252,30 @@ def test_no_filters_passes():
 MEMBERS_SUFFIX = "xsZ6NCzjU_t4YSxQLBcM5A"
 
 
+class FakeKillAll:
+    """Stands in for kill_all in the scans: records each wait instead of sleeping."""
+    def __init__(self):
+        self.waits = []
+
+    def wait(self, seconds=None):
+        self.waits.append(seconds)
+        return False
+
+    def is_set(self):
+        return False
+
+
 class FakeYoutubeDL:
-    """Stands in for yt-dlp: returns `FakeYoutubeDL.results[url]` and records the URLs requested."""
+    """
+    Stands in for yt-dlp: returns `FakeYoutubeDL.results[url]` (or raises it, if it is an
+    exception) and records the URLs requested and the options of each instance.
+    """
     results: dict = {}
     requested: list = []
+    options: list = []
 
     def __init__(self, options):
-        pass
+        FakeYoutubeDL.options.append(options)
 
     def __enter__(self):
         return self
@@ -266,9 +283,12 @@ class FakeYoutubeDL:
     def __exit__(self, *args):
         return False
 
-    def extract_info(self, url, download=False):
+    def extract_info(self, url, download=False, process=True):
         FakeYoutubeDL.requested.append(url)
-        return FakeYoutubeDL.results[url]
+        result = FakeYoutubeDL.results[url]
+        if isinstance(result, BaseException):
+            raise result
+        return result
 
 
 @pytest.fixture
@@ -276,6 +296,7 @@ def fake_ytdlp(monkeypatch):
     monkeypatch.setattr(scan, "YoutubeDL", FakeYoutubeDL)
     monkeypatch.setattr(FakeYoutubeDL, "results", {})
     monkeypatch.setattr(FakeYoutubeDL, "requested", [])
+    monkeypatch.setattr(FakeYoutubeDL, "options", [])
     return FakeYoutubeDL
 
 
@@ -288,7 +309,7 @@ def test_members_scan_ignores_filters(monkeypatch, fake_ytdlp):
         "entries": [{"id": "members0001", "title": "Members chat", "live_status": "is_upcoming",
                      "release_timestamp": None, "channel_id": channel}]}
     monkeypatch.setattr(scan, "extract_video", lambda *a, **k: {"description": "Gaming"})
-    monkeypatch.setattr(getMembers.kill_all, "wait", lambda *a, **k: False)
+    monkeypatch.setattr(scan, "kill_all", FakeKillAll())
     config = ConfigHandler(config={"members_only": {"filtered": channel},
                                    "title_filter": {channel: "(?i)karaoke"}})
 
@@ -1287,3 +1308,300 @@ def test_console_logging_kept_until_config_is_readable(monkeypatch):
         assert len(app_logger.handlers) == 1
     finally:
         common.initialize_logging(ConfigHandler(), force=True)
+
+
+# --- Channel scan pacing ---
+
+BOT_CHECK_ERROR = yt_dlp.utils.DownloadError(
+    "ERROR: [youtube:tab] UUxxxx: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies")
+
+
+def _channel_id(index):
+    return "UC" + f"channel{index:02d}".ljust(22, "x")
+
+
+def _uploads_url(index):
+    return "https://www.youtube.com/playlist?list=UU" + _channel_id(index)[2:]
+
+
+class _Output(list):
+    put = list.append
+
+
+def _scan_config(count, **download_options):
+    channels = {f"channel {i}": _channel_id(i) for i in range(count)}
+    return ConfigHandler(config={
+        "channel_ids_to_match": channels,
+        "unarchived_channel_ids_to_match": channels,
+        "download_options": {"cookies_file": "cookies.txt", "scan_delay": [1, 1], **download_options}})
+
+
+@pytest.fixture
+def scan_env(monkeypatch, fake_ytdlp):
+    """Fake yt-dlp, a kill_all that records waits, and recorded Discord messages."""
+    kill_all = FakeKillAll()
+    monkeypatch.setattr(scan, "kill_all", kill_all)
+    notifications = _Notifications()
+    monkeypatch.setattr(scan.discord_web, "notify", notifications.record)
+    return fake_ytdlp, kill_all, notifications
+
+
+class _Notifications(list):
+    """Discord messages as (id, status); the message texts are kept in `messages`."""
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    def record(self, id, status, message=None, **kwargs):
+        self.append((id, status))
+        self.messages.append(message)
+
+
+@pytest.mark.parametrize("value, expected", [
+    (None, (2.0, 5.0)),
+    (3, (3.0, 3.0)),
+    ([1, 4.5], (1.0, 4.5)),
+    ([6, 2], (2.0, 6.0)),
+    ([-1, 2], (0.0, 2.0)),
+    ("soon", (2.0, 5.0)),
+    ([1, 2, 3], (2.0, 5.0)),
+    (float("inf"), (2.0, 5.0)),
+    (float("nan"), (2.0, 5.0)),
+    (True, (2.0, 5.0)),
+    (6000, (300.0, 300.0)),          # Capped, as scans take turns
+    ([1, 6000], (1.0, 300.0)),
+])
+def test_scan_delay_config(value, expected):
+    options = {} if value is None else {"scan_delay": value}
+    assert ConfigHandler(config={"download_options": options}).get_scan_delay() == expected
+
+
+def test_stream_scan_waits_before_each_channel(scan_env):
+    import getYTDLP
+    fake, kill_all, notifications = scan_env
+    for i in range(3):
+        fake.results[_uploads_url(i)] = {"entries": []}
+    getYTDLP.main(_Output(), config=_scan_config(3))
+    assert kill_all.waits == [1.0, 1.0, 1.0]
+    assert len(fake.requested) == 3
+
+
+def test_stream_scan_backs_off_and_stops_after_bot_checks(scan_env):
+    import getYTDLP
+    fake, kill_all, notifications = scan_env
+    for i in range(5):
+        fake.results[_uploads_url(i)] = BOT_CHECK_ERROR
+    getYTDLP.main(_Output(), config=_scan_config(5))
+    # Delay, bot check pause, delay, doubled pause, delay, third bot check: the scan stops
+    assert kill_all.waits == [1.0, scan.BOT_CHECK_PAUSE_SECONDS, 1.0, scan.BOT_CHECK_PAUSE_SECONDS * 2, 1.0]
+    assert len(fake.requested) == scan.BOT_CHECK_LIMIT
+    # One message for the whole scan instead of a playlist error per channel
+    assert notifications == [("Stream scan", "scan-blocked")]
+    assert "2 remaining channels were skipped" in notifications.messages[0]
+    assert "Blocked: channel 0, channel 1, channel 2" in notifications.messages[0]
+
+
+def test_bot_checks_in_a_row_reset_after_a_listed_channel(scan_env):
+    import getYTDLP
+    fake, kill_all, notifications = scan_env
+    for i in range(5):
+        fake.results[_uploads_url(i)] = BOT_CHECK_ERROR
+    # randomise_lists is off, so channel 2 is the third one listed
+    fake.results[_uploads_url(2)] = {"entries": []}
+    getYTDLP.main(_Output(), config=_scan_config(5))
+    assert len(fake.requested) == 5
+    # Not stopped, but the blocked channels are reported once at the end
+    assert notifications == [("Stream scan", "scan-blocked")]
+    assert notifications.messages[0].startswith("Stream scan finished, but YouTube's bot check blocked 4 of 5 channels.")
+
+
+def test_scan_without_bot_checks_sends_no_summary(scan_env):
+    import getYTDLP
+    fake, kill_all, notifications = scan_env
+    for i in range(2):
+        fake.results[_uploads_url(i)] = {"entries": []}
+    getYTDLP.main(_Output(), config=_scan_config(2))
+    assert notifications == []
+
+
+def test_bot_check_on_the_last_channel_is_not_reported_as_stopped(scan_env):
+    import getYTDLP
+    fake, kill_all, notifications = scan_env
+    for i in range(3):
+        fake.results[_uploads_url(i)] = BOT_CHECK_ERROR
+    getYTDLP.main(_Output(), config=_scan_config(3))
+    # No pause after the last channel, and nothing was skipped
+    assert kill_all.waits == [1.0, scan.BOT_CHECK_PAUSE_SECONDS, 1.0, scan.BOT_CHECK_PAUSE_SECONDS * 2, 1.0]
+    assert notifications == [("Stream scan", "scan-blocked")]
+    assert "finished" in notifications.messages[0] and "skipped" not in notifications.messages[0]
+
+
+def test_other_scan_errors_still_send_playlist_errors(scan_env):
+    import getYTDLP
+    fake, kill_all, notifications = scan_env
+    fake.results[_uploads_url(0)] = yt_dlp.utils.DownloadError("ERROR: This channel does not exist.")
+    getYTDLP.main(_Output(), config=_scan_config(1))
+    assert notifications == [(_channel_id(0), "playlist-error")]
+    assert kill_all.waits == [1.0]
+
+
+def _listing_with_blocked_extraction(fake):
+    """A listing with a live video, one that needs a full extraction (bot check) and two more live/unknown ones."""
+    fake.results[_uploads_url(0)] = {"entries": [
+        {"id": "livevideo01", "live_status": "is_live"},
+        {"id": "needsextr01", "url": "https://www.youtube.com/watch?v=needsextr01"},
+        {"id": "needsextr02", "url": "https://www.youtube.com/watch?v=needsextr02"},
+        {"id": "livevideo02", "live_status": "is_live"},
+    ]}
+    fake.results["https://www.youtube.com/watch?v=needsextr01"] = BOT_CHECK_ERROR
+    fake.results["https://www.youtube.com/watch?v=needsextr02"] = {"id": "needsextr02", "live_status": "is_live"}
+
+
+def test_bot_check_in_a_listed_video_keeps_the_videos_found(scan_env, monkeypatch):
+    """A bot check in a full extraction stops further extractions, but the listed videos are still found."""
+    fake, kill_all, notifications = scan_env
+    _listing_with_blocked_extraction(fake)
+    monkeypatch.setattr(scan, "status_cache", scan.VideoStatusCache())
+    with pytest.raises(scan.ChannelBlocked) as blocked:
+        scan.get_upcoming_or_live_videos(_channel_id(0), _scan_config(1), tab="streams")
+    assert scan.is_bot_check(blocked.value)
+    assert [video.id for video in blocked.value.videos] == ["livevideo01", "livevideo02"]
+    # No more extractions after the bot check
+    assert "https://www.youtube.com/watch?v=needsextr02" not in fake.requested
+
+
+def test_stream_scan_queues_videos_of_a_blocked_channel(scan_env, monkeypatch):
+    import getYTDLP
+    fake, kill_all, notifications = scan_env
+    _listing_with_blocked_extraction(fake)
+    monkeypatch.setattr(scan, "status_cache", scan.VideoStatusCache())
+    found = _Output()
+    getYTDLP.main(found, config=_scan_config(1))
+    assert [video.id for video in found] == ["livevideo01", "livevideo02"]
+    assert notifications == [("Stream scan", "scan-blocked")]
+
+
+def test_bot_check_in_a_description_lookup_counts(scan_env, monkeypatch):
+    """A bot check while fetching a description for the filter blocks the channel, and no more descriptions are fetched."""
+    fake, kill_all, notifications = scan_env
+    channel = _channel_id(0)
+    fake.results[_uploads_url(0)] = {"entries": [
+        {"id": "descvideo01", "title": "Gaming", "live_status": "is_live"},
+        {"id": "descvideo02", "title": "Chatting", "live_status": "is_live"},
+        {"id": "karaoke0001", "title": "Karaoke", "live_status": "is_live"},
+    ]}
+    fake.results["https://www.youtube.com/watch?v=descvideo01"] = BOT_CHECK_ERROR
+    fake.results["https://www.youtube.com/watch?v=descvideo02"] = {"id": "descvideo02", "description": "singing"}
+    config = ConfigHandler(config={"title_filter": {channel: "(?i)karaoke"},
+                                   "description_filter": {channel: "(?i)singing"}})
+    with pytest.raises(scan.ChannelBlocked) as blocked:
+        scan.get_upcoming_or_live_videos(channel, config, tab="streams")
+    # The title match still counts; the unknown description is checked by the next scan
+    assert [video.id for video in blocked.value.videos] == ["karaoke0001"]
+    assert "https://www.youtube.com/watch?v=descvideo02" not in fake.requested
+
+
+def test_description_filter_outside_scans_still_swallows_errors(monkeypatch):
+    """getJson uses the filters without a pacer: a failed lookup only means the description is unknown."""
+    def blocked(url, config, this_logger, raise_bot_check=False):
+        assert raise_bot_check is False
+        return None
+    monkeypatch.setattr(scan, "extract_video", blocked)
+    config = ConfigHandler(config={"description_filter": {"UCdesc": "(?i)singing"}})
+    assert scan.passes_filters({"id": "nodesc00001", "title": "x"}, "UCdesc", config) is False
+
+
+def test_unarchived_scan_resumes_saved_monitors_after_bot_checks(scan_env, monkeypatch):
+    import getYTDLP
+    fake, kill_all, notifications = scan_env
+    for i in range(3):
+        fake.results[_uploads_url(i)] = BOT_CHECK_ERROR
+    monkeypatch.setattr(scan, "saved_unarchived_ids", lambda *a, **k: ["saved000001"])
+    found = _Output()
+    getYTDLP.main(found, unarchived=True, config=_scan_config(3))
+    assert [video.id for video in found] == ["saved000001"]
+    assert notifications == [("Unarchived scan", "scan-blocked")]
+
+
+def test_members_scan_stops_after_bot_checks(scan_env):
+    import getMembers
+    fake, kill_all, notifications = scan_env
+    members = {}
+    for i in range(4):
+        suffix = f"member{i:02d}".ljust(22, "x")
+        members[f"member {i}"] = "UC" + suffix
+        fake.results["https://www.youtube.com/playlist?list=UUMO" + suffix] = BOT_CHECK_ERROR
+    getMembers.main(_Output(), config=ConfigHandler(config={"members_only": members,
+                                                           "download_options": {"scan_delay": 1}}))
+    assert len(fake.requested) == scan.BOT_CHECK_LIMIT
+    assert kill_all.waits[0] == 1.0
+    assert notifications == [("Members scan", "scan-blocked")]
+
+
+@pytest.mark.parametrize("scan_with_cookies, unarchived, expected", [
+    (True, False, "cookies.txt"),
+    (False, False, None),
+    (False, True, "cookies.txt"),   # Only the stream scan leaves the cookies out
+])
+def test_scan_with_cookies(scan_env, scan_with_cookies, unarchived, expected):
+    import getYTDLP
+    fake, kill_all, notifications = scan_env
+    fake.results[_uploads_url(0)] = {"entries": []}
+    getYTDLP.main(_Output(), unarchived=unarchived, config=_scan_config(1, scan_with_cookies=scan_with_cookies))
+    assert fake.options[-1]["cookiefile"] == expected
+
+
+def test_full_extractions_keep_cookies_when_scan_skips_them():
+    config = _scan_config(1, scan_with_cookies=False)
+    assert scan.scan_ytdlp_options(config, common.logger, flat=False)["cookiefile"] == "cookies.txt"
+
+
+def test_channel_scans_take_turns():
+    import checks
+    order = []
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def first(output, active_ids=()):
+        order.append("first start")
+        first_started.set()
+        release_first.wait(5)
+        order.append("first end")
+
+    def second(output, active_ids=()):
+        order.append("second")
+
+    one = threading.Thread(target=checks.get_videos_with_queue, args=(first, "stream", "first scan"))
+    one.start()
+    assert first_started.wait(5)
+    two = threading.Thread(target=checks.get_videos_with_queue, args=(second, "stream", "second scan"))
+    two.start()
+    two.join(0.3)
+    assert order == ["first start"]
+    assert checks.is_waiting("second scan") and not checks.is_waiting("first scan")
+    release_first.set()
+    one.join(5)
+    two.join(5)
+    assert order == ["first start", "first end", "second"]
+    assert not checks._channel_scan_lock.locked()
+    assert not checks.is_waiting("second scan")
+
+
+def test_schedule_rows_show_waiting_scans(monkeypatch):
+    import checks
+    monkeypatch.setattr(checks, "_waiting_checks", {"streams"})
+    rows = {row["id"]: row for row in checks.schedule_rows()}
+    assert rows["streams-checker"]["waiting"] is True
+    assert rows["unarchived-checker"]["waiting"] is False
+
+
+def test_waiting_channel_scan_gives_up_on_shutdown(monkeypatch):
+    import checks
+    stopping = threading.Event()
+    monkeypatch.setattr(checks, "kill_all", stopping)
+    assert checks.acquire_channel_scan_lock("first scan")
+    try:
+        threading.Timer(0.2, stopping.set).start()
+        assert checks.acquire_channel_scan_lock("second scan") is False
+    finally:
+        checks.release_channel_scan_lock()

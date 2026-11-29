@@ -6,6 +6,7 @@ config file (for example through the web UI) apply to the next check without a r
 """
 import json
 import logging
+import math
 import os
 import stat
 from pathlib import Path, PurePath
@@ -20,6 +21,10 @@ DEFAULT_CONFIG_FILE = "config.toml"
 # Lower bound for any "wait before checking again" value, to stop a typo in the config from
 # turning into a tight yt-dlp extraction loop.
 MINIMUM_RECHECK_SECONDS = 60
+
+# Seconds (min, max) between the channels of a channel scan, see ConfigHandler.get_scan_delay
+DEFAULT_SCAN_DELAY = (2.0, 5.0)
+MAXIMUM_SCAN_DELAY = 300.0
 
 
 def default_config_path() -> str:
@@ -293,6 +298,35 @@ class ConfigHandler:
 
     def randomise_lists(self) -> bool:
         return self.download_options.get('randomise_lists', False)
+
+    def get_scan_delay(self) -> tuple[float, float]:
+        """
+        (min, max) seconds to wait before each channel of a channel scan; the wait is picked at
+        random in between. `scan_delay` is a number (always that long) or [min, max].
+        An invalid value is logged and the default is used.
+        """
+        value = self.download_options.get('scan_delay', DEFAULT_SCAN_DELAY)
+        try:
+            if isinstance(value, bool):
+                raise TypeError("not a number")
+            if isinstance(value, (list, tuple)):
+                low, high = (float(v) for v in value)
+            else:
+                low = high = float(value)
+            if not (math.isfinite(low) and math.isfinite(high)):
+                raise ValueError("not finite")
+        except (TypeError, ValueError):
+            logging.getLogger("holo.config").warning(
+                "Invalid download_options.scan_delay {0!r} (a number or [min, max] expected), using {1}".format(
+                    value, list(DEFAULT_SCAN_DELAY)))
+            low, high = DEFAULT_SCAN_DELAY
+        # Channel scans take turns, so a typo such as 6000 would hold up every other scan
+        low, high = (min(max(v, 0.0), MAXIMUM_SCAN_DELAY) for v in (low, high))
+        return min(low, high), max(low, high)
+
+    def get_scan_with_cookies(self) -> bool:
+        """Whether the stream scan sends the cookies file when listing channels' uploads playlists."""
+        return bool(self.download_options.get('scan_with_cookies', True))
 
     # --- Waiting, stalls and limits ---
 

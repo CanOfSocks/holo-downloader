@@ -143,6 +143,9 @@ def send_webhook(notification: _Notification) -> None:
         embed = _channel_embed("Membership error", "Error checking membership streams for [{0}](https://www.youtube.com/channel/{0}). \nCheck cookies!".format(video_id), notification)
     elif status == "playlist-error":
         embed = _channel_embed("Playlist error", "Error checking streams playlist for [{0}](https://www.youtube.com/channel/{0}). \nCheck cookies!".format(video_id), notification)
+    elif status == "scan-blocked":
+        # `id` is the name of the scan (e.g. "Stream scan")
+        embed = DiscordEmbed("Channel scan blocked", description=notification.message, color="ff0000")
     else:
         title, color = _VIDEO_STATUSES.get(status, ("Notification", "03b2f8"))
         embed = _video_embed(title, color, notification)

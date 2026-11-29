@@ -332,10 +332,10 @@ LIVE_STATUSES = ("is_live", "post_live")
 
 
 def ytdlp_options(config: ConfigHandler, ytdlp_logger: Any, flat: bool = False,
-                  defaults: Optional[Dict[str, Any]] = None) -> dict:
+                  defaults: Optional[Dict[str, Any]] = None, cookies: bool = True) -> dict:
     """
-    Base yt-dlp options for an extraction that downloads nothing: cookies, proxy and logger, plus
-    the caller's `defaults`.
+    Base yt-dlp options for an extraction that downloads nothing: cookies (unless `cookies` is
+    False), proxy and logger, plus the caller's `defaults`.
     flat=True:  cheap playlist listing (one request per page); the user's `ytdlp_options` are not
                 applied as they are intended for video extraction.
     flat=False: full extraction of a single video, with the user's `ytdlp_options` (e.g. a PO token
@@ -346,7 +346,7 @@ def ytdlp_options(config: ConfigHandler, ytdlp_logger: Any, flat: bool = False,
     options: dict[str, Any] = {
         'quiet': True,
         'skip_download': True,
-        'cookiefile': config.get_cookies_file(),
+        'cookiefile': config.get_cookies_file() if cookies else None,
         'logger': ytdlp_logger,
         **(defaults or {}),
     }
