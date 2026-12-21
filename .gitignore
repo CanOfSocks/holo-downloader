@@ -1,0 +1,13 @@
+.env
+livestream_dl
+__pycache__
+.pytest_cache/
+# Local Python virtual environment (not part of the repo or the Docker image)
+.venv/
+venv/
+# Created by the web app when run locally
+stream_history.db*
+# cookies.txt is tracked as a blank placeholder so `docker compose` always has a file to mount.
+# Never commit real cookies: after pasting them in, run
+#   git update-index --skip-worktree cookies.txt
+# so git ignores local changes to it (.gitignore can't do this for a tracked file).

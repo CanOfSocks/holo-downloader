@@ -471,6 +471,8 @@ unarchived_tempdir = "/app/temp/unarchived/"
 remove_ip = true
 log_level = "INFO"
 randomise_lists = true
+scan_delay = [2, 5]
+scan_with_cookies = true
 clean_urls = true
 unarchived_download_chat = true
 ytdlp_options = '{"extractor_args": {"youtubepot-bgutilhttp": {"base_url": ["http://bgutilhttp:4416"]}}}'
@@ -484,6 +486,10 @@ include_m3u8 = true
 [community_tab_options]
 archive_file = "/app/com-tab-archive.txt"
 community_dir = "/app/CommunityPosts"
+# Defaults to cookies_file in [download_options]
+cookies_file = "/app/cookies.txt"
+# Write the cookies YouTube refreshes back to the cookies file
+save_cookies = true
 
 [cron_schedule]
 streams = "*/30 * * * *"

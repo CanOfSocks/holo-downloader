@@ -1,318 +1,212 @@
-from subprocess import Popen 
-from yt_dlp import YoutubeDL
-from getConfig import ConfigHandler
-from datetime import datetime, timedelta, timezone    
-import os
-from time import sleep
-import re
-import random
-import logging
+"""
+Shared state and helpers used by the web app, the channel scans and the downloaders: the
+shutdown event (kill_all, from shutdown.py), logging, small utilities, YouTube oEmbed requests and
+base yt-dlp options. Channel scanning itself is in scan.py.
+"""
+import copy
+import enum
+import html
 import json
-from typing import List, Dict, Any, Optional, Union
-
-from livestream_dl.YoutubeURL import YTDLPLogger
-
-import signal
-
+import logging
+import logging.handlers
+import os
+import random
+import re
 import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Union
 
-kill_all = threading.Event()
+import httpx
 
-original_sigint = signal.getsignal(signal.SIGINT)
+from getConfig import ConfigHandler
+from livestream_dl import getUrls, headers
+from livestream_dl.download_Live import create_http_client
+# Set when the application is shutting down (see shutdown.py); used throughout as common.kill_all
+from shutdown import kill_all  # noqa: F401
 
-def handle_shutdown(signum, frame):
-    """Signal handler to set the kill_all event."""
-    kill_all.set()
-    sleep(5)
-    if callable(original_sigint):
-        original_sigint(signum, frame)
+# --- Logging ---
 
-# common
-signal.signal(signal.SIGINT, handle_shutdown)
+# Every logger of the application is a child of this one ("holo.web", "holo.Downloader", ...).
+# Only this logger has handlers, so there is a single console handler and a single log file
+# handler: several handlers rotating the same file would rotate it independently and lose lines.
+APP_LOGGER_NAME = "holo"
+_logging_lock = threading.Lock()
+# None: no handlers yet; "console": console only (no readable config yet); "config": set up from the config
+_logging_state: Optional[str] = None
 
-from platform import system
-if system() == "Windows":
-    # SIGTERM won’t fire — but SIGBREAK will on Ctrl-Break
-    signal.signal(signal.SIGBREAK, handle_shutdown)
-else:
-    # normal POSIX termination
-    signal.signal(signal.SIGTERM, handle_shutdown)
 
-from livestream_dl.download_Live import setup_logging
+class _LogFormatter(logging.Formatter):
+    """'[LEVEL] [video id] time - message', with the video id part only for job loggers (see initialize_logging)."""
+    def format(self, record: logging.LogRecord) -> str:
+        video_id = getattr(record, "video_id", None)
+        record.video_tag = f" [{video_id}]" if video_id else ""
+        return super().format(record)
 
-def initialize_logging(config: ConfigHandler = None, logger_name = None, force = False, video_id: str = None):
+
+def _log_level(name: str) -> int:
+    level = logging.getLevelName(str(name).upper())   # Also knows livestream_dl's VERBOSE level
+    return level if isinstance(level, int) else logging.INFO
+
+
+def _file_handler(log_file: str, options: Dict[str, Any]) -> logging.Handler:
+    if options.get("maxBytes"):
+        return logging.handlers.RotatingFileHandler(log_file, maxBytes=options["maxBytes"],
+                                                    backupCount=options.get("backupCount") or 5, encoding="utf-8")
+    if options.get("when"):
+        return logging.handlers.TimedRotatingFileHandler(log_file, when=options["when"],
+                                                         backupCount=options.get("backupCount") or 7, encoding="utf-8")
+    return logging.FileHandler(log_file, mode="a", encoding="utf-8")
+
+
+def _configure_app_logger(config: Optional[ConfigHandler], force: bool) -> None:
+    """
+    Add the console (and log file) handlers to the application logger. They are set up once from
+    the config; if the config can't be read yet, console-only handlers are set up once and replaced
+    when a config is first available. force replaces them again (e.g. `web.py --config`).
+    """
+    global _logging_state
+    app_logger = logging.getLogger(APP_LOGGER_NAME)
+    with _logging_lock:
+        if config is not None:
+            # The level is applied every time, so a changed log_level applies to the next check or download
+            app_logger.setLevel(_log_level(config.get_log_level()))
+        if not force and (_logging_state == "config" or (_logging_state == "console" and config is None)):
+            return
+        if config is None:
+            app_logger.setLevel(logging.INFO)
+        # Handlers further up (e.g. gunicorn's root logger) must not print every line again
+        app_logger.propagate = False
+        formatter = _LogFormatter("[%(levelname)s]%(video_tag)s %(asctime)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+        handlers: list[logging.Handler] = [logging.StreamHandler()]
+        log_file = config.get_log_file() if config is not None else None
+        if log_file:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
+                handlers.append(_file_handler(log_file, config.get_log_file_options()))
+            except OSError:
+                # Unable to create or open the file (e.g. read-only mount): log to the console only
+                pass
+        # The new handlers are added before the old ones are removed, so no line logged by another
+        # thread meanwhile is lost (at worst one is printed twice)
+        old_handlers = list(app_logger.handlers)
+        for handler in handlers:
+            handler.setFormatter(formatter)
+            app_logger.addHandler(handler)
+        for handler in old_handlers:
+            app_logger.removeHandler(handler)
+            handler.close()
+        _logging_state = "config" if config is not None else "console"
+
+
+def initialize_logging(config: Optional[ConfigHandler] = None, logger_name: Optional[str] = None,
+                       force: bool = False, video_id: Optional[str] = None) -> Union[logging.Logger, logging.LoggerAdapter]:
+    """
+    Return the logger `holo.<logger_name>` (the application logger if no name is given). With a
+    video_id, the logger is wrapped so each line shows the video id. The handlers are configured
+    from the config file the first time; later calls only apply the configured log level.
+    If the config can't be read (e.g. it doesn't exist yet) console-only INFO logging is used
+    until it can.
+    """
     if config is None:
-        config = ConfigHandler()
-        
-    logger = setup_logging(
-        log_level=config.get_log_level(), 
-        console=True, 
-        file=config.get_log_file(), 
-        file_options=config.get_log_file_options(),
-        logger_name=logger_name,
-        force=force,
-        video_id=video_id
-    )
+        try:
+            config = ConfigHandler()
+        except Exception:
+            config = None
+    _configure_app_logger(config, force)
+    logger = logging.getLogger(f"{APP_LOGGER_NAME}.{logger_name}" if logger_name else APP_LOGGER_NAME)
+    if video_id:
+        return logging.LoggerAdapter(logger, {"video_id": video_id})
     return logger
+
 
 logger = initialize_logging()
 
-def vid_executor(streams: List[str], command: str, config: ConfigHandler = None, unarchived: bool = False, frequency: str = None) -> list[str] | str:    
-    if config is None:
-        config = ConfigHandler()
 
-    if config.randomise_lists() is True:
-        streams = random_sample(streams)
-    
-    if(command == "spawn"):
-        if unarchived is True:
-            download_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'unarchived.py')
-        else:
-            download_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'downloadVid.py')
-        
-        if frequency:
-            frequency_sec = cron_frequency(frequency)
-            sleep_time = frequency_sec / max(len(streams) + 1, 2)
-        else:
-            sleep_time = 60
-        
-        for i, live in enumerate(streams):
-            if kill_all.is_set():
-                break
-            cmd_args = ["python", download_script, '--', live]
-            logging.debug("Executing: {0}".format(' '.join(cmd_args)))
-            Popen(cmd_args, start_new_session=True)
-            if i < len(streams) - 1:
-                logging.debug("Sleeping for {0}".format(sleep_time))
-                sleep(random.uniform(max(sleep_time/2, 1.0), max(sleep_time * 1.25, 1.0)))   
-        
-    elif(command == "bash"):
-        bash_array = ' '.join(streams)
-        logging.info(bash_array)
-        return bash_array            
-    else:
-        logging.info(streams)
-    return streams
-    
-def titleFilter(live: Dict[str, Any], channel_id: str, config: ConfigHandler = None) -> Optional[bool]:
-    if config is None:
-        config = ConfigHandler()
-
-    #print(channel_id, type(channel_id))
-
-    titFilter = config.get_title_filter().get(channel_id, None)
-    if titFilter is None:
-        return None
-    
+def setup_umask() -> None:
     try:
-        search = re.search(titFilter, live.get('title'))
-        if(search):
-            return True
-        else:
-            return False
-    except:
-        logging.exception("Filter failed")
-        return None
-    
-def descriptionFilter(live: Dict[str, Any], channel_id: str, config: ConfigHandler = None) -> Optional[bool]:
-    if config is None:
-        config = ConfigHandler()
-
-    descFilter = config.get_desc_filter().get(channel_id, None)    
-    if descFilter is None:
-        return None
-    
-    desc = live.get('description', None)
-    if desc is None:
-        ydl_opts = {
-            'quiet': True,
-            'force_generic_extractor': True,
-            'sleep_interval': 1,
-            'sleep_interval_requests': 1,
-            'no_warnings': True,
-            'cookiefile': config.get_cookies_file(),
-        }
-        
-        with YoutubeDL(ydl_opts) as ydl:
-            url = "https://www.youtube.com/watch?v={0}".format(live.get('id'))
-            info = ydl.extract_info(url, download=False)
-            logging.debug(info)
-            desc = info.get('description')
-    
-    try:
-        if re.search(descFilter, desc):
-            return True
-        else:
-            return False
-    except:
-        return None
-    
-
-def filtering(live: Dict[str, Any], channel_id: str, config: ConfigHandler = None) -> bool:
-    if config is None:
-        config = ConfigHandler()
-
-    # We pass the valid 'config' instance down so sub-functions don't need to re-instantiate it
-    title = titleFilter(live, channel_id, config)
-    description = descriptionFilter(live, channel_id, config)
-    
-    if(title or description):
-        return True
-    elif(title is None and description is None):
-        return True
-    else:
-        return False
-       
-def withinFuture(config: ConfigHandler = None, releaseTime: Optional[int] = None) -> bool:
-    if config is None:
-        config = ConfigHandler()
-
-    lookahead = config.get_look_ahead()
-    lookbehind = config.get_look_behind()
-    if(not releaseTime):
-        return True
-
-    release = datetime.fromtimestamp(releaseTime, timezone.utc)    
-    ahead_limit = datetime.now(timezone.utc) + timedelta(hours=lookahead)
-    behind_limit = datetime.now(timezone.utc) - timedelta(hours=lookbehind)
-    return behind_limit <= release <= ahead_limit
-    
-def getAvailability(live: Any, config: ConfigHandler = None):
-    if config is None:
-        config = ConfigHandler()
-
-    if live.availability is None:        
-        options = {
-            "cookiefile": config.get_cookies_file(),
-            "quiet": True
-        }
-        with YoutubeDL(options) as ydl: 
-            try:
-                info_dict = ydl.extract_info("https://youtu.be/{0}".format(live.id), download=False)
-                live.description = info_dict.get('description', None)
-                live.availability = info_dict.get('availability', None)
-            except:
-                pass
-    return live.availability
-
-def get_upcoming_or_live_videos(channel_id: str, config: ConfigHandler = None, tab: str = None, passed_logger: logging.Logger = None) -> List[str]:
-    if config is None:
-        config = ConfigHandler()
-    
-    this_logger = passed_logger or logger 
-
-    ydl_opts = {
-        'quiet': True,
-        'extract_flat': True,
-        'sleep_interval': 1,
-        'sleep_interval_requests': 1,
-        'no_warnings': True,
-        'cookiefile': config.get_cookies_file(),
-        "logger": YTDLPLogger(logger=this_logger),
-        'playlist_items': '1:{0}'.format(config.get_ytlp_playlist_limit() or 10),
-    }
-    #if config.get_ytlp_playlist_limit():
-    #    ydl_opts.update({'playlist_items': '1:{0}'.format(config.get_ytlp_playlist_limit() or 3)})
-
-    try:
-        with YoutubeDL(ydl_opts) as ydl:
-            if tab == "membership":
-                if channel_id.startswith("UUMO"):
-                    url = "https://www.youtube.com/playlist?list={0}".format(channel_id)
-                elif channel_id.startswith("UC") or channel_id.startswith("UU"):
-                    url = "https://www.youtube.com/playlist?list={0}".format("UUMO" + channel_id[2:])
-                else:
-                    ydl_opts.update({'playlist_items': '1:10'})
-                    url = "https://www.youtube.com/channel/{0}/{1}".format(channel_id, tab)
-                    
-            elif tab == "streams":
-                if channel_id.startswith("UU"):
-                    url = "https://www.youtube.com/playlist?list={0}".format(channel_id)
-                elif channel_id.startswith("UC"):
-                    url = "https://www.youtube.com/playlist?list={0}".format("UU" + channel_id[2:])
-                elif channel_id.startswith("UUMO"):
-                    url = "https://www.youtube.com/playlist?list={0}".format("UU" + channel_id[4:])
-                else:
-                    ydl_opts.update({'playlist_items': '1:10'})
-                    url = "https://www.youtube.com/channel/{0}/{1}".format(channel_id, tab)
-                    
-            else:
-                ydl_opts.update({'playlist_items': '1:10'})
-                url = "https://www.youtube.com/channel/{0}/{1}".format(channel_id, tab)
-                
-            
-            info = ydl.extract_info(url, download=False)
-            #logging.debug(json.dumps(info))
-            upcoming_or_live_videos = []
-            
-            for video in info['entries']:
-
-                # Fallback if video availability doesn't exist in extracted info
-                if video.get('live_status', None) is None and video.get('duration') is None:
-                    try:
-                        video = ydl.extract_info(video.get('url'), download=False)
-                    except Exception as e:
-                        logger.error("Unable to find availability information for video {0}: {1}".format(video.get('url'), str(e)))
-                        continue
-
-                # Config is passed explicitly here
-                passes_filter = filtering(video, video.get('channel_id') or channel_id, config)
-                is_future = withinFuture(config, video.get('release_timestamp', None))
-                
-                this_logger.debug("({1}) live_status = {0}".format(video.get('live_status'),video.get('id')))
-
-                if (video.get('live_status') == 'is_live' or video.get('live_status') == 'post_live' or (video.get('live_status') == 'is_upcoming' and is_future)) and passes_filter:                    
-                    #logging.debug(json.dumps(video))
-                    upcoming_or_live_videos.append(video.get('id'))
-
-            return list(set(upcoming_or_live_videos))
+        if os.name != 'nt' and os.getenv("UMASK", None) is not None:
+            umask = int(os.getenv("UMASK", "002"), 8)
+            logger.debug("Setting UMASK to {0:o}".format(umask))
+            os.umask(umask)
     except Exception as e:
-        this_logger.exception("An unexpected error occurred when trying to fetch videos")
-        raise
-    
-def combine_unarchived(ids: List[str], config: ConfigHandler = None, passed_logger: logging.Logger = None) -> List[str]:
-    if config is None:
-        config = ConfigHandler()
-    this_logger = passed_logger or logger
-    
-    yta_pattern = r"^([0-9A-Za-z_-]{10}[048AEIMQUYcgkosw])\.info\.json$"
-    directory = config.get_unarchived_temp_folder()
-    if not os.path.exists(directory):
-        os.makedirs(directory, exist_ok=True)
-    files = [
-        f for f in os.listdir(directory)
-        if os.path.isfile(os.path.join(directory, f))
-    ]
-    this_logger.debug("Existing files: {0}".format(files))
-    id_set = set(ids)
+        logger.exception("Unable to setup UMASK: {0}".format(e))
 
-    for file in files:
-        match = re.match(yta_pattern, file)
-        if match:
-            group1 = match.group(1)  
-            this_logger.debug("[Unarchived] Found ID {0} from filename {1}".format(group1, file))          
-            id_set.add(str(group1))
-    
-    return list(id_set)
 
-def cron_frequency(cron_expr: str) -> float:
-    from croniter import croniter
-    now = datetime.now()
-    cron = croniter(cron_expr, now)
-    next_time = cron.get_next(datetime)
-    next_time_after = cron.get_next(datetime)
-    interval_seconds = (next_time_after - next_time).total_seconds()
-    return interval_seconds
+# --- Small utilities ---
 
-def replace_ip_in_json(file_name: str):
-    pattern = re.compile(r'((?:[0-9]{1,3}\.){3}[0-9]{1,3})|((?:[a-f0-9]{1,4}:){7}[a-f0-9]{1,4})')
-    with open(file_name, 'r', encoding="utf8") as file:
-        content = file.read()
-    modified_content = re.sub(pattern, '0.0.0.0', content)
-    with open(file_name, 'w', encoding="utf8") as file:
-        file.write(modified_content)
-        
-def random_sample(data: Union[List, tuple, Dict], k: int = None) -> Union[List, tuple, Dict]:
+@dataclass(frozen=True)
+class DiscoveredVideo:
+    """A video found by a channel scan. live_status / release_timestamp are hints from the scan and may be None."""
+    id: str
+    channel_id: Optional[str] = None
+    live_status: Optional[str] = None
+    release_timestamp: Optional[float] = None
+    # Added by hand in the web UI: the look-ahead window isn't applied while it waits
+    manual: bool = False
+
+
+class BoundedCache:
+    """
+    Small thread-safe LRU cache with an optional time-to-live. Used for data fetched from YouTube
+    that is requested repeatedly (descriptions, oEmbed info). Bounded so it can't grow forever
+    in a long-running container.
+    """
+    def __init__(self, max_entries: int = 500, ttl: Optional[float] = None):
+        self.max_entries: int = max_entries
+        self.ttl: Optional[float] = ttl
+        self._entries: "OrderedDict[str, tuple[float, Any]]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return default
+            stored_at, value = entry
+            if self.ttl is not None and time.monotonic() - stored_at > self.ttl:
+                del self._entries[key]
+                return default
+            self._entries.move_to_end(key)
+            return value
+
+    def set(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._entries[key] = (time.monotonic(), value)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+
+
+class WaitResult(enum.Enum):
+    ELAPSED = "elapsed"   # The full time passed
+    WOKEN = "woken"       # The wake event was set (e.g. "check now" or a channel scan update)
+    STOPPED = "stopped"   # kill_all or the job's own stop event was set
+
+
+def interruptible_wait(seconds: float, stop: threading.Event, wake: Optional[threading.Event] = None) -> WaitResult:
+    """
+    Sleep for up to `seconds`, returning early if the application is shutting down, the job is
+    cancelled (`stop`), or `wake` is set. `wake` is cleared when it ends the wait.
+    The events are polled at least once a second so a shutdown is never delayed noticeably.
+    """
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if kill_all.is_set() or stop.is_set():
+            return WaitResult.STOPPED
+        if wake is not None and wake.is_set():
+            wake.clear()
+            return WaitResult.WOKEN
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return WaitResult.ELAPSED
+        (wake or stop).wait(min(remaining, 1.0))
+
+
+def random_sample(data: Union[List, tuple, Dict], k: Optional[int] = None) -> Union[List, tuple, Dict]:
+    """Return the items of a list, tuple or dict in a random order (or a random subset of k items)."""
     if k is None:
         k = len(data)
     if isinstance(data, list):
@@ -320,62 +214,149 @@ def random_sample(data: Union[List, tuple, Dict], k: int = None) -> Union[List, 
     elif isinstance(data, tuple):
         return tuple(random.sample(data, k))
     elif isinstance(data, dict):
-        sampled_items = dict(random.sample(list(data.items()), k))
-        return sampled_items
-    else:
-        raise TypeError("Unsupported data type. Only lists, tuples, and dictionaries are allowed.")
-    
-import os
+        return dict(random.sample(list(data.items()), k))
+    raise TypeError("Unsupported data type. Only lists, tuples, and dictionaries are allowed.")
 
-if os.name == 'nt':
-    import msvcrt
-else:
-    import fcntl
 
-class FileLock:
-    def __init__(self, path):
-        self.path = path
-        self.file = None
+# --- HTTP / YouTube oEmbed ---
 
-    def acquire(self, timeout=None):
-        self.file = open(self.path, 'a+')
-        if os.name == 'nt':
-            msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+OEMBED_URL = "https://www.youtube.com/oembed"
+OEMBED_TIMEOUT = httpx.Timeout(15.0, connect=10.0)
+# Info shown in the web UI and Discord messages rarely changes, so it is reused for a while
+EMBED_INFO_CACHE_SECONDS = 600
 
-    def release(self):
-        if self.file:
-            if os.name == 'nt':
-                self.file.seek(0)
-                msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(self.file, fcntl.LOCK_UN)
-            self.file.close()
-            self.file = None
-            # Remove the lock file after releasing the lock
-            try:
-                os.remove(self.path)
-            except FileNotFoundError:
-                pass  # The file was already removed
-            except OSError as e:
-                # Log other file removal errors
-                logging.warning(f"Warning: Could not remove lock file: {e}")
-            except Exception as e:
-                logging.exception("Unexpected exception occurred trying to remove lock file")
+# Shared httpx clients by proxy setting: (client, time.monotonic() it was last handed out)
+_http_clients: dict[str, tuple[httpx.Client, float]] = {}
+_http_clients_lock = threading.Lock()
+_embed_info_cache = BoundedCache(max_entries=500, ttl=EMBED_INFO_CACHE_SECONDS)
+# A client not handed out for this long is closed. Far longer than any request takes (see
+# OEMBED_TIMEOUT), so a request is never still using it; while jobs started before a proxy change
+# still use the old setting, both clients stay open.
+IDLE_CLIENT_CLOSE_SECONDS = 1800
 
-    def __enter__(self):
-        self.acquire()
-        return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.release()
+def get_http_client(proxy: Optional[Union[str, dict]] = None) -> httpx.Client:
+    """
+    A shared httpx client for the proxy setting, so connections are reused instead of a new client
+    (and TLS handshake) for every request. httpx clients are safe to share between threads.
+    Clients of other proxy settings that haven't been used for IDLE_CLIENT_CLOSE_SECONDS are
+    closed, so old connection pools don't pile up after the proxy setting changes.
+    """
+    key = json.dumps(proxy, sort_keys=True, default=str)
+    now = time.monotonic()
+    idle: list[httpx.Client] = []
+    with _http_clients_lock:
+        entry = _http_clients.get(key)
+        client = entry[0] if entry is not None and not entry[0].is_closed else None
+        if client is None:
+            client = create_http_client(proxies=proxy, max_connections=4, timeout=OEMBED_TIMEOUT)
+        _http_clients[key] = (client, now)
+        for other_key, (other, last_used) in list(_http_clients.items()):
+            if other_key != key and now - last_used > IDLE_CLIENT_CLOSE_SECONDS:
+                del _http_clients[other_key]
+                idle.append(other)
+    for other in idle:
+        other.close()
+    return client
 
-def setup_umask():
+
+def close_http_clients() -> None:
+    """Close every shared client (used by the tests)."""
+    with _http_clients_lock:
+        clients = [client for client, _ in _http_clients.values()]
+        _http_clients.clear()
+    for client in clients:
+        client.close()
+
+
+@dataclass
+class OembedResult:
+    status_code: Optional[int]      # None if the request failed (timeout, network error)
+    data: Optional[Dict[str, Any]]  # Parsed JSON for a 200 response
+    error: Optional[str] = None
+
+
+def fetch_oembed(video_id: str, proxy: Optional[Union[str, dict]] = None) -> OembedResult:
+    """
+    Request YouTube's oEmbed info for a video. This is a single small request (about 1 KB) that
+    doesn't use yt-dlp or the player API, so it is used as a cheap availability check.
+    Typical responses: 200 public/unlisted, 401 private or embedding disabled, 404 removed/missing.
+    """
     try:
-        if os.name != 'nt' and os.getenv("UMASK", None) is not None:
-            umask = int(os.getenv("UMASK", "002"), 8)
-            logging.debug("Setting UMASK to {0}".format(umask))
-            os.umask(umask)
-    except Exception as e:
-        logging.exception("Unable to setup UMASK: {0}".format(e))
+        response = get_http_client(proxy).get(
+            OEMBED_URL,
+            params={"format": "json", "url": f"https://www.youtube.com/watch?v={video_id}"},
+            headers=headers.get_httpx_header(),
+        )
+    except (httpx.HTTPError, RuntimeError) as e:
+        # RuntimeError: the shared client was closed (see get_http_client)
+        return OembedResult(status_code=None, data=None, error=f"{type(e).__name__}: {e}")
+
+    if response.status_code != 200:
+        return OembedResult(status_code=response.status_code, data=None, error=f"HTTP {response.status_code}")
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if data.get("title") is None:
+        # Before a stream starts the oEmbed "title" can be missing while the embed HTML still
+        # contains it as an escaped attribute (title="..."), so take it from there.
+        title_match = re.search(r'title=\\u0022(.*?)\\u0022', response.text)
+        if title_match:
+            data["title"] = html.unescape(json.loads(f'"{title_match.group(1)}"'))
+    # The embed HTML is large and not used
+    data.pop("html", None)
+    return OembedResult(status_code=200, data=data)
+
+
+def get_embed_info(video_id: str, proxy: Optional[Union[str, dict]] = None) -> Dict[str, Any]:
+    """Cached oEmbed info (title, author, thumbnail) for display. Returns {} if unavailable."""
+    cached = _embed_info_cache.get(video_id)
+    if cached is not None:
+        return cached
+    result = fetch_oembed(video_id, proxy=proxy)
+    info: Dict[str, Any] = dict(result.data or {})
+    if info and not info.get("thumbnail_url"):
+        info["thumbnail_url"] = f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg"
+    # Failed requests are not cached, so the next caller tries again
+    if result.status_code == 200:
+        _embed_info_cache.set(video_id, info)
+    return info
+
+
+# --- yt-dlp ---
+
+# yt-dlp live statuses of a stream that can be downloaded as a live stream
+LIVE_STATUSES = ("is_live", "post_live")
+
+
+def ytdlp_options(config: ConfigHandler, ytdlp_logger: Any, flat: bool = False,
+                  defaults: Optional[Dict[str, Any]] = None, cookies: bool = True) -> dict:
+    """
+    Base yt-dlp options for an extraction that downloads nothing: cookies (unless `cookies` is
+    False), proxy and logger, plus the caller's `defaults`.
+    flat=True:  cheap playlist listing (one request per page); the user's `ytdlp_options` are not
+                applied as they are intended for video extraction.
+    flat=False: full extraction of a single video, with the user's `ytdlp_options` (e.g. a PO token
+                provider), which override everything else. ignore_no_formats_error lets an upcoming
+                video return its info (live_status / release_timestamp) instead of raising
+                "This live event will begin in...".
+    """
+    options: dict[str, Any] = {
+        'quiet': True,
+        'skip_download': True,
+        'cookiefile': config.get_cookies_file() if cookies else None,
+        'logger': ytdlp_logger,
+        **(defaults or {}),
+    }
+    proxy = getUrls.proxy_for_ytdlp(config.get_proxy())
+    if proxy:
+        options['proxy'] = proxy
+    if flat:
+        options['extract_flat'] = True
+    else:
+        options['ignore_no_formats_error'] = True
+        # Deep copy so the nested extractor_args of the config are never modified by yt-dlp
+        options.update(copy.deepcopy(config.get_ytdlp_options() or {}))
+    return options
