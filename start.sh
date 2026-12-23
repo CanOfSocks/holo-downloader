@@ -43,11 +43,23 @@ fi
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/app/.cache}"
 mkdir -p "$XDG_CACHE_HOME"
 
+# User/group to run as. If only one is set, the other gets a default rather than being ignored.
+if [ -n "$PUID" ] && [ -z "$PGID" ]; then
+    PGID="$PUID"
+    echo "PGID is not set, using PUID ($PUID) as the group ID"
+elif [ -n "$PGID" ] && [ -z "$PUID" ]; then
+    PUID=0
+    echo "WARNING: PUID is not set, running as root with group ID $PGID"
+fi
+
+# Command prefix that drops root before gunicorn starts; empty (stay root) without PUID/PGID
+RUN_AS=""
+
 # Alpine-specific User/Group logic
-if [ -n "$PUID" ] && [ -n "$PGID" ]; then
+if [ -n "$PUID" ]; then
     # Check if group GID already exists in /etc/group
     EXISTING_GROUP=$(grep ":x:$PGID:" /etc/group | cut -d: -f1)
-    
+
     if [ -z "$EXISTING_GROUP" ]; then
         GROUPNAME="holoweb-$PGID"
         addgroup -g "$PGID" "$GROUPNAME"
@@ -55,8 +67,10 @@ if [ -n "$PUID" ] && [ -n "$PGID" ]; then
         GROUPNAME="$EXISTING_GROUP"
     fi
 
-    # Check if user exists
-    if ! id -u "$USERNAME" >/dev/null 2>&1; then
+    # Create the user unless it exists (container restart) or the UID already belongs to another
+    # user of the image (e.g. 65534, nobody), which adduser would refuse
+    EXISTING_USER=$(awk -F: -v uid="$PUID" '$3 == uid {print $1; exit}' /etc/passwd)
+    if [ -z "$EXISTING_USER" ] && ! id -u "$USERNAME" >/dev/null 2>&1; then
         # -D: Don't assign password
         # -G: Add to group
         # -u: User ID
@@ -66,6 +80,14 @@ if [ -n "$PUID" ] && [ -n "$PGID" ]; then
 
     chown "$PUID:$PGID" /app /app/*
     chown -R "$PUID:$PGID" "$XDG_CACHE_HOME"
+
+    # Not gunicorn's --user/--group: those only change the workers, the master would stay root.
+    # su-exec and env both exec, so gunicorn is still PID 1. HOME is set to a directory the user
+    # can always write to (gunicorn creates its control socket under it).
+    RUN_AS="su-exec $PUID:$PGID env HOME=/app"
+    echo "Running as UID $PUID, GID $PGID"
+else
+    echo "PUID/PGID are not set, running as root"
 fi
 
 # The "starting" Discord notification is sent by web.py when the app starts
@@ -88,15 +110,6 @@ if [ -n "$UMASK" ]; then
     GUNICORN_ARGS="$GUNICORN_ARGS --umask $UMASK"
 fi
 
-# Append user/group if variables are set
-if [ -n "$PUID" ]; then
-    GUNICORN_ARGS="$GUNICORN_ARGS --user $PUID"
-fi
-
-if [ -n "$PGID" ]; then
-    GUNICORN_ARGS="$GUNICORN_ARGS --group $PGID"
-fi
-
 GUNICORN_ARGS="$GUNICORN_ARGS $APP_MODULE"
 
-exec gunicorn $GUNICORN_ARGS
+exec $RUN_AS gunicorn $GUNICORN_ARGS
