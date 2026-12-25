@@ -40,7 +40,8 @@ RUN chmod +x *.py /app/start.sh && touch /app/cookies.txt
 # --- System Dependencies ---
 RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/testing/" >> /etc/apk/repositories && \
     # Add some dns caching because it is cheap to do
-    apk add --no-cache dnsmasq && \
+    # su-exec lets start.sh drop root before it starts gunicorn (PUID/PGID)
+    apk add --no-cache dnsmasq su-exec && \
     #
     # Install Python Dependencies in one go
     # We upgrade pip first, then install requirements
@@ -63,7 +64,7 @@ RUN python --version && deno --version && ffmpeg -version
 RUN mkdir -p /root/.cache ; chmod -R 777 /root/.cache
 
 CMD []
-# Exec form, so start.sh (which ends with `exec gunicorn`) replaces it as PID 1 and gunicorn receives
+# Exec form, so start.sh (which ends by exec-ing gunicorn) replaces it as PID 1 and gunicorn receives
 # the SIGTERM from `docker stop` directly. With `sh -c` a shell could stay PID 1 without passing the
 # signal on, and Docker would kill everything after its stop timeout without a graceful shutdown.
 ENTRYPOINT [ "/app/start.sh" ]

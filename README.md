@@ -59,8 +59,8 @@ These variables configure the container runtime.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `PUID` | *None* | User ID to run the application as. Maps file permissions on the host. |
-| `PGID` | *None* | Group ID to run the application as. Maps file permissions on the host. |
+| `PUID` | *None* | User ID to run the application as. Maps file permissions on the host. The application runs as root if neither `PUID` nor `PGID` is set. |
+| `PGID` | *None* | Group ID to run the application as. Maps file permissions on the host. Defaults to the value of `PUID` if only that is set; `PGID` alone still runs as root, with this group. |
 | `TZ` | *None* | Timezone for the container (e.g., `Europe/London`). |
 | `PORT` | `5000` | The port the Web UI listens on inside the container. |
 | `UMASK` | *None* | Sets the file creation mask (permissions) for downloaded files. |
